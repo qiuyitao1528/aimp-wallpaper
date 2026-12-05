@@ -1050,6 +1050,24 @@ def c66():
     assert p4[0][2] == "同 ms 译文", p4
 
 
+# ---- 67 关机/注销消息被接管且在消息内同步恢复原壁纸（Tk 默认不处理 → 进程被杀，桌面留渲染图） ----
+def c67():
+    from pathlib import Path
+    src = Path(__file__).resolve().parents[1] / "aimp_wallpaper" / "__main__.py"
+    s = src.read_text(encoding="utf-8")
+    assert "_install_session_end_hook(root, _on_session_end)" in s, "关机消息未接管"
+    h = s[s.index("def _on_session_end"):s.index("root.destroy = _quit_app")]
+    # 关机消息处于输入同步呼叫上下文：本线程发 COM 会被拒，恢复必须在线程里做、消息处理里等它完成
+    i_thr = h.index("def _restore():")
+    assert "restore_original(cfg)" in h and h.index("restore_original(cfg)") > i_thr, \
+        "关机恢复必须放在线程里（本线程 COM 调用在关机消息内被拒）"
+    i_done = h.index("\n        done.wait(")
+    assert i_done > h.index("restore_original(cfg)"), \
+        "关机处理必须等恢复线程完成再返回（返回后进程随即被系统结束）"
+    assert "stop.set()" in h and h.index("stop.set()") < h.index("restore_original(cfg)"), \
+        "必须先停渲染线程再恢复，否则在途渲染会盖掉原壁纸"
+
+
 # ---- 58 进度更新不受播放状态门控冻结（此前 state!=2 时 position 冻结 → 歌词卡第一行） ----
 def c58():
     node = func_ast("aimp_wallpaper/aimp_api.py", "_on_timer")
@@ -1170,6 +1188,7 @@ for n, title, fn in [
     (62, "属性 GET 走 SendMessageW（防回值丢失回归）", c62),
     (63, "切到无歌词歌曲后清空上一首歌词（防陈旧残留）", c63),
     (64, "WAV 内嵌歌词（RIFF ID3 块）可读", c64),
+    (67, "关机消息接管+同步恢复原壁纸", c67),
 ]:
     check(n, title, fn)
 

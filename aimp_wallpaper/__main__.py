@@ -164,6 +164,41 @@ def _worker_round(ipc, cfg, stop, render, state: dict):
         state["cover"], state["meta"] = cover, meta_now
 
 
+_WM_QUERYENDSESSION, _WM_ENDSESSION = 0x0011, 0x0016
+_SESSION_HOOKS = {}  # 回调对象与旧 wndproc 必须和窗口同寿命：被 GC 即跳进已释放内存
+_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, ctypes.c_uint,
+                              ctypes.c_size_t, ctypes.c_ssize_t)
+
+
+def _install_session_end_hook(tk_win, on_session_end) -> None:
+    """接管窗口的关机/注销/重启消息。Tk 默认不处理这两条消息——系统发完直接杀进程，
+    退出路径（含恢复原壁纸）一条都不走，下次开机桌面还停着我们的渲染图。"""
+    u32 = ctypes.windll.user32
+    u32.GetAncestor.restype = wintypes.HWND
+    u32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+    u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    u32.CallWindowProcW.restype = ctypes.c_ssize_t
+    u32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_ssize_t]
+    hwnd = u32.GetAncestor(tk_win.winfo_id(), 2)  # GA_ROOT：Tk 顶层的外层包装窗口
+
+    def proc(h, msg, wp, lp):
+        if msg == _WM_QUERYENDSESSION:
+            return 1
+        if msg == _WM_ENDSESSION and wp:  # wp=0 表示关机被别的程序取消，不动作
+            try:
+                on_session_end()
+            except Exception:
+                applog.log_exc("关机恢复原壁纸失败:\n", *sys.exc_info())
+            return 0
+        return u32.CallWindowProcW(ctypes.c_void_p(old), h, msg, wp, lp)
+
+    old = u32.SetWindowLongPtrW(hwnd, -4, ctypes.cast(_WNDPROC(proc), ctypes.c_void_p).value)
+    _SESSION_HOOKS[hwnd] = (proc, old)
+    applog.log(f"已接管关机消息 hwnd={hwnd}")
+
+
 def _acquire_single_instance_mutex() -> bool:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.restype = ctypes.c_void_p
@@ -366,7 +401,34 @@ def main():
         applog.log("销毁 UI")
         _real_destroy()
 
+    def _on_session_end():
+        """关机/注销/重启：系统只给几秒，必须在本消息返回前恢复完。
+        本消息处于"输入同步呼叫"上下文，当前线程发 COM 调用会被拒
+        （RPC_E_CANTCALLOUT_ININPUTSYNCCALL），所以恢复放到线程里做、这里原地等。"""
+        applog.log("系统关机/注销：恢复原壁纸")
+        stop.set()
+        if not cfg.get("restore_on_quit", True):
+            return
+        done = threading.Event()
+
+        def _restore():
+            try:
+                round_done.wait(1.0)  # 等在途渲染落地（render 见 stop 不再起新轮），否则会把恢复盖掉
+                import comtypes
+                comtypes.CoInitialize()
+                applog.log("恢复原壁纸: " + wallpaper.restore_original(cfg))
+            except Exception:
+                applog.log_exc("关机时恢复原壁纸失败:\n", *sys.exc_info())
+            finally:
+                done.set()
+        threading.Thread(target=_restore, daemon=True, name="restore").start()
+        done.wait(4.0)
+
     root.destroy = _quit_app  # 兜住小部件/面板右键的退出路径
+    try:
+        _install_session_end_hook(root, _on_session_end)
+    except Exception:
+        applog.log_exc("接管关机消息失败:\n", *sys.exc_info())
     tray = Tray(root, on_settings=open_settings, on_toggle_vis=toggle_vis,
                 on_toggle_lyrics=toggle_lyrics, on_restore=restore_wp, on_quit=_quit_app)
     atexit.register(lambda: tray.stop())  # 崩溃退出时兜底收托盘图标
